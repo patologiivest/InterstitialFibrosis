@@ -1,0 +1,18 @@
+# Parameters of the analysis in the revised manuscript. Changing any value gives results that are not comparable with the published ones.
+
+image_analysis:
+  tile_size: 1024               # pixels at native resolution (level 0)
+  tile_overlap: 256             # pixels added on every available side (tiles are up to 1536 x 1536)
+  cortex_rule_threshold: 25     # a tile is analysed if 3 x sum(cortex mask, 0/255) / tile area x 100 exceeds this value, i.e. more than about 0.03 % cortex
+  stain_deconvolution:
+    stains: [hematoxylin, eosin, "null"]   # HistomicsTK stain vectors
+    channel: 1                  # 0-based; the eosin-associated component is thresholded
+  red_minus_green:
+    saturated_total_pct: 0.35   # contrast stretch: 0.175 % at each end of the histogram of the whole tile
+    min_object_area: 100        # objects with a smaller contour area (pixels) are removed
+
+statistics:
+  grades: [Minimal, Mild, Moderate, Severe]   # ascending order
+  adult_age: 18                 # the primary eGFR analysis is restricted to this age and above
+  alpha: 0.05
+  bootstrap: {seed: 20261222, replicates: 10000}   # exploratory analysis

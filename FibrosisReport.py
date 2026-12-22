@@ -1,286 +1,211 @@
-# FibrosisReport.py
+"""Interstitial fibrosis (% of cortex) in Sirius Red whole-slide images, before and after exclusion of glomeruli and tubules.
+
+Run `python FibrosisReport.py --help` for the options and see README.md for the input folders."""
+import os
+
+for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_k, "1")
 
 import argparse
+import mmap
+import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import cv2
 import numpy as np
+import openslide
 import pandas as pd
+import yaml
+from openslide.deepzoom import DeepZoomGenerator
 from tqdm import tqdm
 
-from openslide import open_slide
-from openslide.deepzoom import DeepZoomGenerator
-
-from Utils.paths import project_root_from_image, ensure_masks_from_annotations
-from Utils.mask_reader import MaskRegionReader
+from Utils.calibration import pixel_size_um
+from Utils.disk_cache import save_tile_images
+from Utils.fibrosis_methods import exclude_structures, red_minus_green, stain_deconvolution
+from Utils.geojson_mask import offset_inwards, rasterise, read_geometries
+from Utils.mask_io import BLOCK, read_mask, write_mask
+from Utils.paths import STRUCTURES, find_images, project_root_from_image, structure_source
 from Utils.tile_selection import calculate_useful_tiles
-from Utils.disk_cache import tile_cache_dirs, save_disk_tile_bundle
-from Utils.zarr_helpers import count_positive_pixels_level0
-from Utils.image_utils import get_mpp_um, save_binary_mask_tiff
-from Utils.fibrosis_methods import fibrosis_red_green, fibrosis_stain_deconv
+
+METHODS = {"stain_decon": "sd", "red_green_filtering": "rg"}  # command-line name -> prefix in the reports
+# Every slide pixel has a one-byte code with one bit for each of these properties.
+BIT = {name: 1 << i for i, name in enumerate(("Cortex", "Tubules", "Glomeruli", "Tubules_offset", "sd", "rg"))}
+STATE = {}  # shared with the worker processes, which are forked after it has been filled
 
 
-def process_one_image(
-    image_path: str,
-    method: str,
-    report_mode: str,
-    save_mask: bool,
-    post_processing: bool,
-    storage_mode: str,
-    tile_size: int = 1024,
-    overlap: int = 256,
-    cortex_tile_threshold_pct: float = 25.0,
-):
-    img = Path(image_path)
-    root = project_root_from_image(img)
-    stem = img.stem
+def after(codes, method, tubules="Tubules"):
+    return exclude_structures((codes & BIT[method]) > 0, codes & BIT["Glomeruli"], codes & BIT[tubules])
 
-    fibrosis_masks_dir = root / "Fibrosis Masks" / method
-    fibrosis_reports_dir = root / "Fibrosis Reports" / method
-    fibrosis_masks_dir.mkdir(parents=True, exist_ok=True)
-    fibrosis_reports_dir.mkdir(parents=True, exist_ok=True)
 
-    mask_paths = ensure_masks_from_annotations(str(img))
-    cortex_mask_path = mask_paths["Cortex"]
-    glom_mask_path = mask_paths["Glomeruli"]
-    tub_mask_path = mask_paths["Tubules"]
+def analyse_tile(address):
+    """Both methods on one tile. Returns its position, the codes to merge and a row for the tile report."""
+    s = STATE
+    if "deepzoom" not in s:
+        s["deepzoom"] = DeepZoomGenerator(openslide.OpenSlide(s["image"]), s["cfg"]["tile_size"], s["cfg"]["tile_overlap"], False)
+    dz, cfg = s["deepzoom"], s["cfg"]
+    level = dz.level_count - 1
+    rgb = np.array(dz.get_tile(level, address))
+    (x, y), _, (w, h) = dz.get_tile_coordinates(level, address)
+    structures = s["codes"][y:y + h, x:x + w] & np.uint8(BIT["Cortex"] | BIT["Tubules"] | BIT["Glomeruli"])
+    cortex = (structures & BIT["Cortex"]) > 0
+    if rgb.shape[:2] != cortex.shape:
+        raise RuntimeError(f"Tile {address} has an unexpected size")
+    out = np.zeros((h, w), np.uint8)
+    row = dict(image=s["stem"], tile_col=address[0], tile_row=address[1], x0=x, y0=y, x1=x + w, y1=y + h, cortex_pct_of_tile=100 * cortex.mean())
+    masks = {}
+    for m in s["methods"]:
+        before = stain_deconvolution(rgb, cortex, **cfg["stain_deconvolution"]) if m == "sd" else red_minus_green(rgb, cortex, **cfg["red_minus_green"])
+        out |= before.astype(np.uint8) * np.uint8(BIT[m])
+        masks[f"{m}_before"] = before
+        masks[f"{m}_after"] = exclude_structures(before, structures & BIT["Glomeruli"], structures & BIT["Tubules"])
+    row |= {f"{k}_pct_of_tile": 100 * v.mean() for k, v in masks.items()}
+    if s["tile_folder"]:
+        save_tile_images(s["tile_folder"], f"{s['stem']}__c{address[0]}_r{address[1]}_x{x}_y{y}_w{w}_h{h}", rgb, masks)
+    return (x, y, w, h), out, row
 
-    slide = open_slide(str(img))
-    dz_img = DeepZoomGenerator(slide, tile_size=tile_size, overlap=overlap, limit_bounds=False)
-    level = dz_img.level_count - 1
 
-    cortex_reader = MaskRegionReader(cortex_mask_path)
-    glom_reader = MaskRegionReader(glom_mask_path)
-    tub_reader = MaskRegionReader(tub_mask_path)
+def process_one_image(image, cfg, methods=("sd", "rg"), report="simple", save_masks=True, disk=False, mpp=None, offset_px=0, workers=1, output=None):
+    """Analyse one slide. Returns one row of the summary report. Memory: about one byte per slide pixel (or a temporary file with disk=True)."""
+    cv2.setNumThreads(1)
+    image = Path(image)
+    stem, root = image.stem, project_root_from_image(image)
+    output = Path(output) if output else root
+    sources = {k: structure_source(root, k, stem) for k in STRUCTURES}
+    if offset_px and sources["Tubules"].suffix != ".geojson":
+        raise ValueError("The tubule offset needs the tubule outlines as GeoJSON, not a mask.")
+    reports = output / "Fibrosis Reports"
+    reports.mkdir(parents=True, exist_ok=True)
 
-    useful_tiles = calculate_useful_tiles(
-        image_path=str(img),
-        tile_deepzoom_object=dz_img,
-        useful_region_annotation_path=cortex_mask_path,
-        level=level,
-        percentage_threshold=cortex_tile_threshold_pct,
-    )
+    slide = openslide.OpenSlide(str(image))
+    width, height = slide.dimensions
+    mpp_x, mpp_y, mpp_source = pixel_size_um(slide, mpp)
+    deepzoom = DeepZoomGenerator(slide, cfg["tile_size"], cfg["tile_overlap"], False)
 
-    W, H = map(int, slide.dimensions)
-
-    memmap_path = None
-    disk_dirs = None
-
-    if storage_mode == "DISK":
-        memmap_path = fibrosis_masks_dir / f"{stem}__tmp_full_mask.dat"
-        full_mask = np.memmap(str(memmap_path), dtype=np.uint8, mode="w+", shape=(H, W))
-        full_mask[:] = 0
-        disk_dirs = tile_cache_dirs(root, method, stem)
+    temporary = None
+    if disk:
+        temporary = reports / f"{stem}__tmp_codes.dat"
+        codes = np.memmap(temporary, np.uint8, "w+", shape=(height, width))
     else:
-        full_mask = np.zeros((H, W), dtype=np.uint8)
+        codes = np.frombuffer(mmap.mmap(-1, width * height), np.uint8).reshape(height, width)  # anonymous shared memory
+    try:
+        # 1. Annotations
+        outlines = {}
+        for k, path in sources.items():
+            if path.suffix == ".geojson":
+                geometries = read_geometries(path)
+                outlines[k] = len(geometries)
+                rasterise(geometries, codes, BIT[k])
+                if k == "Tubules" and offset_px:
+                    rasterise(offset_inwards(geometries, offset_px)[0], codes, BIT["Tubules_offset"])
+            else:
+                read_mask(path, codes, BIT[k])
 
-    tile_rows = []
+        # 2. Tiles; a pixel is positive if it is positive in at least one of the overlapping tiles
+        tiles = calculate_useful_tiles(deepzoom, codes, BIT["Cortex"], cfg["cortex_rule_threshold"])
+        STATE.clear()
+        STATE.update(image=str(image), stem=stem, cfg=cfg, methods=methods, codes=codes, tile_folder=output / "Fibrosis Tile Cache" / stem if disk else None)
+        rows = []
 
-    for (col, row) in tqdm(useful_tiles, desc=f"[{stem}] tiles ({method})"):
-        tile_rgb = np.array(dz_img.get_tile(level, (col, row)))  # RGB
-        th, tw = tile_rgb.shape[0], tile_rgb.shape[1]
+        def merge(results):
+            for (x, y, w, h), code, row in tqdm(results, total=len(tiles), desc=f"[{stem}] tiles"):
+                codes[y:y + h, x:x + w] |= code
+                rows.append(row)
 
-        loc, _, size = dz_img.get_tile_coordinates(level=level, address=(col, row))
-        x0, y0 = loc
-        w0, h0 = size
-
-        cortex = cortex_reader.read_region_level0(x0, y0, w0, h0)
-        tubules = tub_reader.read_region_level0(x0, y0, w0, h0)
-        glomeruli = glom_reader.read_region_level0(x0, y0, w0, h0)
-
-        if cortex.shape != (th, tw):
-            cortex = cv2.resize(cortex, (tw, th), interpolation=cv2.INTER_NEAREST)
-        if tubules.shape != (th, tw):
-            tubules = cv2.resize(tubules, (tw, th), interpolation=cv2.INTER_NEAREST)
-        if glomeruli.shape != (th, tw):
-            glomeruli = cv2.resize(glomeruli, (tw, th), interpolation=cv2.INTER_NEAREST)
-
-        if method == "red_green_filtering":
-            fib = fibrosis_red_green(tile_rgb, cortex, tubules, glomeruli, structural_removal=True, post_processing=post_processing)
-        elif method == "stain_decon":
-            fib = fibrosis_stain_deconv(tile_rgb, cortex, tubules, glomeruli, structural_removal=True, post_processing=post_processing)
+        if workers > 1 and "fork" in mp.get_all_start_methods():
+            with ProcessPoolExecutor(workers, mp_context=mp.get_context("fork")) as pool:
+                merge(pool.map(analyse_tile, tiles))
         else:
-            raise ValueError("Method must be one of: stain_decon, red_green_filtering")
+            merge(map(analyse_tile, tiles))
 
-        min_x = int(max(x0, 0))
-        min_y = int(max(y0, 0))
-        max_x = int(min(x0 + w0, W))
-        max_y = int(min(y0 + h0, H))
+        # 3. Pixel counts: number of pixels with each code
+        n = np.zeros(256, np.int64)
+        for y in range(0, height, BLOCK):
+            n += np.bincount(codes[y:y + BLOCK].ravel(), minlength=256)
+        code = np.arange(256, dtype=np.uint8)
+        has = {k: (code & v) > 0 for k, v in BIT.items()}
+        count = lambda select: int(n[select].sum())
+        cortex_px = count(has["Cortex"])
+        if cortex_px == 0:
+            raise ValueError(f"{stem}: the cortex annotation is empty")
+        area = lambda px: px * mpp_x * mpp_y / 1e6 if mpp_x else np.nan
+        structures = has["Cortex"] & (has["Tubules"] | has["Glomeruli"])
+        row = dict(image=stem, width_px=width, height_px=height, mpp_x_um=mpp_x, mpp_y_um=mpp_y, mpp_source=mpp_source,
+                   tiles_analysed=len(tiles), tubule_outlines=outlines.get("Tubules"), glomerulus_outlines=outlines.get("Glomeruli"),
+                   cortex_px=cortex_px, structures_px=count(structures), structures_pct_of_cortex=100 * count(structures) / cortex_px,
+                   cortex_area_mm2=area(cortex_px), tubules_area_mm2=area(count(has["Cortex"] & has["Tubules"])),
+                   glomeruli_area_mm2=area(count(has["Cortex"] & has["Glomeruli"])), interstitium_area_mm2=area(cortex_px - count(structures)))
+        for m in methods:
+            values = {"before": count(has[m]), "after": count(after(code, m))}
+            if offset_px:
+                values["after_offset"] = count(after(code, m, "Tubules_offset"))
+            for k, px in values.items():
+                row |= {f"{m}_{k}": 100 * px / cortex_px, f"{m}_{k}_px": px, f"{m}_{k}_area_mm2": area(px)}
+        if offset_px:
+            row["tubule_offset_px"] = offset_px
 
-        out_h = max_y - min_y
-        out_w = max_x - min_x
-
-        fib_u8 = (fib > 0).astype(np.uint8) * 255
-        fib_u8 = fib_u8[:out_h, :out_w]
-        tile_crop = tile_rgb[:out_h, :out_w, :]
-
-        region = full_mask[min_y:max_y, min_x:max_x]
-        full_mask[min_y:max_y, min_x:max_x] = np.maximum(region, fib_u8)
-
-        tile_img_path = ""
-        tile_mask_path = ""
-        tile_comp_path = ""
-
-        if storage_mode == "DISK":
-            tile_img_path, tile_mask_path, tile_comp_path = save_disk_tile_bundle(
-                dirs=disk_dirs,
-                stem=stem,
-                col=col,
-                row=row,
-                x0=min_x,
-                y0=min_y,
-                w=out_w,
-                h=out_h,
-                tile_rgb_crop=tile_crop,
-                fibrosis_mask_u8=fib_u8,
-            )
-
-        if report_mode == "full":
-            tile_rows.append(
-                {
-                    "Image name": stem,
-                    "method": method,
-                    "tile_col": col,
-                    "tile_row": row,
-                    "x0": min_x,
-                    "y0": min_y,
-                    "x1": max_x,
-                    "y1": max_y,
-                    "Fibrosis % (tile)": float((fib_u8 > 0).mean() * 100.0),
-                    "Cortex % (tile)": float((cortex[:out_h, :out_w] > 0).mean() * 100.0),
-                    "tile_image_path": tile_img_path,
-                    "tile_fibrosis_mask_path": tile_mask_path,
-                    "tile_fibrosis_component_path": tile_comp_path,
-                }
-            )
-
-    fibrosis_mask_path = str(fibrosis_masks_dir / f"{stem}.tiff")
-    if save_mask:
-        save_binary_mask_tiff(np.asarray(full_mask), fibrosis_mask_path)
-
-    mpp = get_mpp_um(slide)
-    if mpp is None:
-        mpp_x = mpp_y = 1.0
-        pixel_area_um2 = 1.0
-        note = "mpp_missing_used_1.0"
-    else:
-        mpp_x, mpp_y = mpp
-        pixel_area_um2 = mpp_x * mpp_y
-        note = ""
-
-    cortex_px = count_positive_pixels_level0(cortex_mask_path)
-    tub_px = count_positive_pixels_level0(tub_mask_path)
-    glom_px = count_positive_pixels_level0(glom_mask_path)
-    fibrosis_px = int((np.asarray(full_mask) > 0).sum())
-
-    fibrosis_pct = (fibrosis_px / cortex_px * 100.0) if cortex_px > 0 else 0.0
-
-    fibrosis_area_um2 = fibrosis_px * pixel_area_um2
-    cortex_area_um2 = cortex_px * pixel_area_um2
-    tub_area_um2 = tub_px * pixel_area_um2
-    glom_area_um2 = glom_px * pixel_area_um2
-    interstitium_area_um2 = max(cortex_area_um2 - tub_area_um2 - glom_area_um2, 0.0)
-
-    summary_row = {
-        "Image name": stem,
-        "method": method,
-        f"Fibrosis Area {method} (µm²)": fibrosis_area_um2,
-        f"Fibrosis Percentage {method}": fibrosis_pct,
-        "Cortex Area (µm²)": cortex_area_um2,
-        "Tubules Area (µm²)": tub_area_um2,
-        "Glomeruli Area (µm²)": glom_area_um2,
-        "Interstitium Area (µm²)": interstitium_area_um2,
-        "Edema Area (µm²)": np.nan,
-        "mpp_x": mpp_x,
-        "mpp_y": mpp_y,
-        "note": note,
-        "Fibrosis mask path": fibrosis_mask_path if save_mask else "",
-        "Tile cache dir": str(disk_dirs["base"]) if disk_dirs is not None else "",
-    }
-
-    (fibrosis_reports_dir / f"{stem}.csv").write_text(pd.DataFrame([summary_row]).to_csv(index=False), encoding="utf-8")
-
-    if report_mode == "full":
-        (fibrosis_reports_dir / f"{stem}_tiles.csv").write_text(pd.DataFrame(tile_rows).to_csv(index=False), encoding="utf-8")
-
-    cortex_reader.close()
-    glom_reader.close()
-    tub_reader.close()
-
-    if memmap_path is not None:
-        try:
-            memmap_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-
-    slide.close()
-    return summary_row, str(fibrosis_reports_dir)
+        # 4. Files
+        if save_masks:
+            folder = output / "Fibrosis Masks"
+            names = {v: k for k, v in METHODS.items()}
+            for m in methods:
+                write_mask(folder / names[m] / "before_exclusion" / f"{stem}.tiff", codes, lambda c: (c & BIT[m]) > 0)
+                write_mask(folder / names[m] / "after_exclusion" / f"{stem}.tiff", codes, lambda c: after(c, m))
+                if offset_px:
+                    write_mask(folder / names[m] / "after_exclusion_tubule_offset" / f"{stem}.tiff", codes, lambda c: after(c, m, "Tubules_offset"))
+            for k in STRUCTURES + (("Tubules_offset",) if offset_px else ()):
+                write_mask(folder / "structures" / k / f"{stem}.tiff", codes, lambda c: (c & BIT[k]) > 0)
+        if report == "full":
+            pd.DataFrame(rows).to_csv(reports / f"{stem}_tiles.csv", index=False)
+        pd.DataFrame([row]).to_csv(reports / f"{stem}.csv", index=False)
+        return row
+    finally:
+        STATE.clear()
+        slide.close()
+        if temporary:
+            temporary.unlink(missing_ok=True)
 
 
 def parse_args():
-    p = argparse.ArgumentParser(prog="FibrosisReport")
-    p.add_argument("--image_path", required=True)
-
-    fd = p.add_mutually_exclusive_group(required=True)
-    fd.add_argument("-f", action="store_true")
-    fd.add_argument("-d", action="store_true")
-
-    mem = p.add_mutually_exclusive_group(required=False)
-    mem.add_argument("-RAM", action="store_true")
-    mem.add_argument("-DISK", action="store_true")
-
-    p.add_argument("--method", required=True, choices=["stain_decon", "red_green_filtering"])
-    p.add_argument("--report", default="simple", choices=["simple", "full"])
-    p.add_argument("--no-mask", action="store_true")
-    p.add_argument("--post_processing", default="True", choices=["True", "False"])
-    return p.parse_args()
-
-
-def find_images(image_path: Path, is_file: bool):
-    if is_file:
-        return [image_path]
-
-    if (image_path / "Images").exists():
-        images_dir = image_path / "Images"
-    else:
-        images_dir = image_path
-
-    exts = {".svs", ".tif", ".tiff", ".ndpi", ".mrxs"}
-    imgs = [p for p in images_dir.iterdir() if p.is_file() and p.suffix.lower() in exts]
-    return sorted(imgs)
+    p = argparse.ArgumentParser(prog="FibrosisReport", description="Interstitial fibrosis (%% of cortex) before and after exclusion of annotated glomeruli and tubules.")
+    p.add_argument("--image_path", required=True, help="one slide (-f), or a project folder or folder of slides (-d)")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("-f", action="store_true", help="image_path is a file")
+    g.add_argument("-d", action="store_true", help="image_path is a folder")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("-RAM", action="store_true", help="keep the slide-sized array in memory, about 1 byte per pixel (default)")
+    g.add_argument("-DISK", action="store_true", help="keep it in a temporary file, and also save images of every tile")
+    p.add_argument("--method", default="both", choices=[*METHODS, "both"], help="default: both")
+    p.add_argument("--report", default="simple", choices=["simple", "full"], help="full adds one table per slide with a row for every tile")
+    p.add_argument("--no-mask", action="store_true", help="do not save whole-slide masks")
+    p.add_argument("--mpp", type=float, help="pixel size in um for slides without calibration metadata; replaces the metadata of ALL slides in the run")
+    p.add_argument("--tubule_offset_px", type=float, default=0, help="sensitivity analysis: repeat the exclusion with tubule outlines moved inwards by this many pixels (manuscript: 5)")
+    p.add_argument("--workers", type=int, default=1, help="processes per slide (Linux and macOS; default 1)")
+    p.add_argument("--output", help="output folder (default: the project folder)")
+    p.add_argument("--config", default=str(Path(__file__).with_name("config.yaml")), help="default: config.yaml next to this script")
+    a = p.parse_args()
+    if a.tubule_offset_px < 0 or a.workers < 1 or (a.mpp is not None and a.mpp <= 0):
+        p.error("--tubule_offset_px must not be negative; --workers and --mpp must be positive")
+    return a
 
 
 def main():
-    args = parse_args()
-
-    storage_mode = "DISK" if args.DISK else "RAM"
-    save_mask = not args.no_mask
-    post_processing = True if args.post_processing == "True" else False
-
-    image_path = Path(args.image_path)
-    images = find_images(image_path, is_file=args.f)
+    a = parse_args()
+    cfg = yaml.safe_load(open(a.config, encoding="utf-8"))["image_analysis"]
+    images = find_images(Path(a.image_path), a.f)
     if not images:
-        raise FileNotFoundError(f"No images found for: {image_path}")
-
-    summary_rows = []
-    reports_dir_last = None
-
-    for img in images:
-        summary_row, reports_dir = process_one_image(
-            image_path=str(img),
-            method=args.method,
-            report_mode=args.report,
-            save_mask=save_mask,
-            post_processing=post_processing,
-            storage_mode=storage_mode,
-        )
-        summary_rows.append(summary_row)
-        reports_dir_last = reports_dir
-
-    if reports_dir_last is not None:
-        out_path = Path(reports_dir_last) / f"FibrosisReport_{args.report}.csv"
-        pd.DataFrame(summary_rows).to_csv(out_path, index=False)
-        print(f"Saved combined report: {out_path}")
+        raise FileNotFoundError(f"No images found in {a.image_path}")
+    stems = [i.stem for i in images]
+    if len(set(stems)) != len(stems):
+        raise ValueError("Two slides have the same name apart from the extension; their results would overwrite each other.")
+    output = Path(a.output) if a.output else project_root_from_image(images[0])
+    methods = tuple(METHODS.values()) if a.method == "both" else (METHODS[a.method],)
+    rows = [process_one_image(i, cfg, methods, a.report, not a.no_mask, a.DISK, a.mpp, a.tubule_offset_px, a.workers, output) for i in images]
+    f = output / "Fibrosis Reports" / "FibrosisReport.csv"
+    pd.DataFrame(rows).to_csv(f, index=False)
+    print(f"Saved combined report: {f}")
+    if any(r["mpp_source"] == "missing" for r in rows):
+        print("Note: some slides have no pixel size, so their areas are empty (see --mpp). Percentages are not affected.")
 
 
 if __name__ == "__main__":

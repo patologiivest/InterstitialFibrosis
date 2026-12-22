@@ -1,39 +1,28 @@
-# Utils/paths.py
-
+"""Folder conventions."""
 from pathlib import Path
 
-from Utils.geojson_mask import createMask
+IMAGE_EXTENSIONS = {".svs", ".tif", ".tiff", ".ndpi", ".mrxs"}
+STRUCTURES = ("Cortex", "Tubules", "Glomeruli")
 
 
-def project_root_from_image(image_path: Path) -> Path:
-    if image_path.parent.name.lower() == "images":
-        return image_path.parent.parent
-    if image_path.name.lower() == "images":
-        return image_path.parent
-    return image_path.parent
+def project_root_from_image(image: Path) -> Path:
+    return image.parent.parent if image.parent.name.lower() == "images" else image.parent
 
 
-def ensure_masks_from_annotations(image_path: str) -> dict:
-    img = Path(image_path)
-    root = project_root_from_image(img)
-    stem = img.stem
+def find_images(path: Path, is_file: bool):
+    if is_file:
+        return [path]
+    folder = path / "Images" if (path / "Images").exists() else path
+    return sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
 
-    ann_root = root / "Annotations"
-    mask_root = root / "Masks"
 
-    mapping = {
-        "Cortex": (ann_root / "Cortex" / f"{stem}.geojson", mask_root / "Cortex" / f"{stem}.tiff"),
-        "Glomeruli": (ann_root / "Glomeruli" / f"{stem}.geojson", mask_root / "Glomeruli" / f"{stem}.tiff"),
-        "Tubules": (ann_root / "Tubules" / f"{stem}.geojson", mask_root / "Tubules" / f"{stem}.tiff"),
-    }
-
-    out = {}
-    for key, (geo, tif) in mapping.items():
-        if not geo.exists():
-            raise FileNotFoundError(f"Missing annotation file: {geo}")
-        if not tif.exists():
-            tif.parent.mkdir(parents=True, exist_ok=True)
-            createMask(str(geo), str(tif.parent), str(img), save_path=str(tif))
-        out[key] = str(tif)
-
-    return out
+def structure_source(root: Path, structure: str, stem: str) -> Path:
+    """The outline (Annotations/<structure>/<stem>.geojson) or the ready-made mask (Masks/<structure>/<stem>.tiff) of one structure."""
+    outline = root / "Annotations" / structure / f"{stem}.geojson"
+    mask = root / "Masks" / structure / f"{stem}.tiff"
+    if outline.exists() and mask.exists():
+        raise FileExistsError(f"Both {outline} and {mask} exist. Keep only the one to be used.")
+    if not outline.exists() and not mask.exists():
+        raise FileNotFoundError(f"No {structure} annotation for {stem}: expected {outline} or {mask}. "
+                                "If the biopsy has none, supply a GeoJSON file without features.")
+    return outline if outline.exists() else mask

@@ -1,0 +1,31 @@
+# Slides, annotations, masks, reports and clinical data must never be committed
+*.svs
+*.ndpi
+*.mrxs
+*.scn
+*.tif
+*.tiff
+*.png
+*.jpg
+*.jpeg
+*.geojson
+*.qpdata
+*.qpproj
+*.dat
+*.csv
+*.xlsx
+Images/
+Annotations/
+Masks/
+Fibrosis Masks/
+Fibrosis Reports/
+Fibrosis Tile Cache/
+# Figures may show values per patient
+*.pdf
+*.svg
+# The only image that belongs to the repository
+!src/img/Figure1.png
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
